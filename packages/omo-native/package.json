@@ -1,0 +1,43 @@
+{
+  "name": "omo-ai",
+  "version": "5.1.92",
+  "type": "module",
+  "description": "OmO Native - the standalone omo command with the OMO extension built in: bun add -g omo-ai",
+  "bin": {
+    "omo": "bin/omo.js"
+  },
+  "imports": {
+    "#omo-sdk-account-runtime": "./plugin/runtime/omo-sdk/account.js",
+    "#omo-sdk-config-runtime": "./plugin/runtime/omo-sdk/config.js",
+    "#omo-sdk-custody-runtime": "./plugin/runtime/omo-sdk/custody.js",
+    "#omo-sdk-sign-in-runtime": "./plugin/runtime/omo-sdk/sign-in.js"
+  },
+  "exports": {
+    "./remote": {
+      "types": "./bin/lib/remote-sdk.generated.d.ts",
+      "default": "./bin/lib/remote-sdk.generated.js"
+    },
+    "./sdk": {
+      "types": "./bin/lib/omo-sdk.generated.d.ts",
+      "default": "./bin/lib/omo-sdk.generated.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin",
+    "plugin"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "postinstall": "node bin/senpi-patch.mjs"
+  },
+  "dependencies": {
+    "@code-yeongyu/senpi": "2026.12.3"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/code-yeongyu/oh-my-openagent.git"
+  }
+}

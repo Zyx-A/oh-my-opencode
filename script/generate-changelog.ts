@@ -1,13 +1,65 @@
 #!/usr/bin/env bun
 
 import { $ } from "bun"
+import { RELEASE_VERSION_PATTERN } from "./release-latest-flag"
+import { fitReleaseBody } from "./release-notes-budget"
 
-const TEAM = ["actions-user", "github-actions[bot]", "code-yeongyu"]
+const TEAM = ["actions-user", "github-actions[bot]", "code-yeongyu", "sisyphus-dev-ai"]
 
-async function getLatestReleasedTag(): Promise<string | null> {
+// Release automation opens and merges the release-state pull request, so its commits land in every
+// release range. Crediting it as a community contributor misreports who wrote the release.
+export function isCommunityContributor(login: string): boolean {
+  return !TEAM.includes(login) && !login.endsWith("[bot]")
+}
+
+const EXCLUDED_PREFIX_PATTERN = /^(ignore:|test:|chore:|ci:|release:)/i
+const CONTAINED_SURFACE_PATTERN = /\bsenpi\b/i
+
+export function isExcludedReleaseNoteSubject(subject: string): boolean {
+  return EXCLUDED_PREFIX_PATTERN.test(subject) || CONTAINED_SURFACE_PATTERN.test(subject)
+}
+
+function releaseChannel(version: string): string | null {
+  const prerelease = version.replace(/^v/, "").split("-", 2)[1]
+  return prerelease?.split(".", 1)[0] ?? null
+}
+
+function versionCore(version: string): string {
+  return version.split("-", 1)[0] ?? version
+}
+
+/**
+ * A prerelease target measures from its own channel. A stable target measures from the last release
+ * users could run before it: the previous stable, or one of its own prereleases (5.0.0-beta.90 for
+ * 5.0.0). Measuring a first stable from the previous stable spans the whole prerelease line (#8894).
+ */
+function isComparableRelease(version: string, target: string, targetChannel: string | null): boolean {
+  const channel = releaseChannel(version)
+  if (channel === targetChannel) return true
+  return targetChannel === null && versionCore(version) === versionCore(target)
+}
+
+export function selectPreviousReleaseTag(currentVersion: string, tags: readonly string[]): string | null {
+  const target = currentVersion.replace(/^v/, "")
+  const targetChannel = releaseChannel(target)
+  const candidates = tags.flatMap((tag) => {
+    const version = tag.replace(/^v/, "")
+    if (
+      !RELEASE_VERSION_PATTERN.test(version) ||
+      !isComparableRelease(version, target, targetChannel) ||
+      Bun.semver.order(version, target) >= 0
+    )
+      return []
+    return [{ tag, version }]
+  })
+  candidates.sort((left, right) => Bun.semver.order(right.version, left.version))
+  return candidates[0]?.tag ?? null
+}
+
+async function getLatestReleasedTag(currentVersion: string): Promise<string | null> {
   try {
-    const tag = await $`gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty'`.text()
-    return tag.trim() || null
+    const output = await $`gh release list --exclude-drafts --limit 100 --json tagName --jq '.[].tagName'`.text()
+    return selectPreviousReleaseTag(currentVersion, output.split("\n").filter(Boolean))
   } catch {
     return null
   }
@@ -18,9 +70,7 @@ async function generateChangelog(previousTag: string): Promise<string[]> {
 
   try {
     const log = await $`git log ${previousTag}..HEAD --oneline --format="%h %s"`.text()
-    const commits = log
-      .split("\n")
-      .filter((line) => line && !line.match(/^\w+ (ignore:|test:|chore:|ci:|release:)/i))
+    const commits = log.split("\n").filter((line) => line && !isExcludedReleaseNoteSubject(line.replace(/^\w+ /, "")))
 
     if (commits.length > 0) {
       for (const commit of commits) {
@@ -39,15 +89,15 @@ async function getContributors(previousTag: string): Promise<string[]> {
 
   try {
     const compare =
-      await $`gh api "/repos/code-yeongyu/oh-my-opencode/compare/${previousTag}...HEAD" --jq '.commits[] | {login: .author.login, message: .commit.message}'`.text()
+      await $`gh api "/repos/code-yeongyu/oh-my-openagent/compare/${previousTag}...HEAD" --jq '.commits[] | {login: .author.login, message: .commit.message}'`.text()
     const contributors = new Map<string, string[]>()
 
     for (const line of compare.split("\n").filter(Boolean)) {
       const { login, message } = JSON.parse(line) as { login: string | null; message: string }
       const title = message.split("\n")[0] ?? ""
-      if (title.match(/^(ignore:|test:|chore:|ci:|release:)/i)) continue
+      if (isExcludedReleaseNoteSubject(title)) continue
 
-      if (login && !TEAM.includes(login)) {
+      if (login && isCommunityContributor(login)) {
         if (!contributors.has(login)) contributors.set(login, [])
         contributors.get(login)?.push(title)
       }
@@ -71,7 +121,16 @@ async function getContributors(previousTag: string): Promise<string[]> {
 }
 
 async function main() {
-  const previousTag = await getLatestReleasedTag()
+  const packageJson: unknown = await Bun.file(new URL("../package.json", import.meta.url)).json()
+  if (
+    typeof packageJson !== "object" ||
+    packageJson === null ||
+    !("version" in packageJson) ||
+    typeof packageJson.version !== "string"
+  ) {
+    throw new TypeError("package.json must contain a string version")
+  }
+  const previousTag = await getLatestReleasedTag(packageJson.version)
 
   if (!previousTag) {
     console.log("Initial release")
@@ -85,8 +144,10 @@ async function main() {
   if (notes.length === 0) {
     console.log("No notable changes")
   } else {
-    console.log(notes.join("\n"))
+    console.log(fitReleaseBody(notes, previousTag))
   }
 }
 
-main()
+if (import.meta.main) {
+  main()
+}

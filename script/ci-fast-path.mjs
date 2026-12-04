@@ -1,0 +1,124 @@
+#!/usr/bin/env node
+
+import { readFileSync } from "node:fs"
+import { pathToFileURL } from "node:url"
+
+const generatedReleaseMerge =
+  /^Merge pull request #[0-9]+ from code-yeongyu\/release\/v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?-source-state$/
+
+function parseArguments(argv) {
+  const values = new Map()
+  for (let index = 0; index < argv.length; index += 2) {
+    const key = argv[index]
+    const value = argv[index + 1]
+    if (key === undefined || value === undefined || !key.startsWith("--")) {
+      throw new Error("expected --key value arguments")
+    }
+    values.set(key.slice(2), value)
+  }
+  return values
+}
+
+function parseMergeParents(value) {
+  const count = Number(value)
+  if (!Number.isInteger(count) || count < 0) {
+    throw new Error(`expected non-negative integer merge parents, received ${value}`)
+  }
+  return count
+}
+
+function parseBoolean(value) {
+  if (value === "true") return true
+  if (value === "false") return false
+  throw new Error(`expected boolean, received ${value}`)
+}
+
+function readChangedPaths(input) {
+  if (input.length === 0) return []
+  return input
+    .toString("utf8")
+    .split("\0")
+    .filter((path) => path.length > 0)
+}
+
+function isWebPath(path) {
+  return path.startsWith("packages/web/") || path.startsWith("docs/") || path === ".github/workflows/web-ci.yml"
+}
+
+// The non-runtime paths: an explicit
+// allowlist of prose and repository metadata no test loads. Anything not
+// matched here, including a new folder or an unknown extension, is runtime.
+// Nothing under packages/*/src is ever non-runtime: prompts and skills ship
+// from there.
+const packageSourcePath = /^packages\/[^/]+\/src\//
+const topLevelProse = /^[^/]+\.mdx?$/i
+const proseBasename =
+  /^(?:readme|changelog|changes|agents|claude|contributing|code_of_conduct|security|roadmap|third-party-notices|cla)(?:\.[a-z]{2}(?:-[a-z]{2})?)?\.mdx?$|^license(?:\.md|\.txt)?$/i
+const repositoryMetadata = [
+  /^\.github\/workflows\/(?!ci\.yml$)[^/]+\.ya?ml$/,
+  /^\.github\/ISSUE_TEMPLATE\/[^/]+\.ya?ml$/,
+  /^\.github\/assets\/[^/]+\.(?:png|jpe?g|gif|svg|webp)$/i,
+  /^\.github\/FUNDING\.yml$/,
+  /^\.github\/pull_request_template\.md$/,
+]
+
+function isProsePath(path) {
+  if (packageSourcePath.test(path)) return false
+  if (topLevelProse.test(path)) return true
+  return proseBasename.test(path.slice(path.lastIndexOf("/") + 1))
+}
+
+// A runtime-touching path can change what a test observes. It is reported in
+// the CI summary; it never selects the OS matrix.
+export function isRuntimePath(path) {
+  if (isWebPath(path) || isProsePath(path)) return false
+  return !repositoryMetadata.some((pattern) => pattern.test(path))
+}
+
+// One rule for every event (#16077): a pull request runs the Linux legs; a push (dev, master) and a dispatched run
+// (publish.yml pins the release source that way, #15094) run Linux, macOS and Windows. No label, path or branch
+// name changes the matrix. A red push run on dev is answered by auto-revert.yml, not by a gate before merge.
+export function classifyCiMode({ eventName, headCommitMessage, changedPaths, diffAvailable, mergeParentCount }) {
+  const classificationEvent = eventName === "workflow_dispatch" ? "push" : eventName
+  const subject = headCommitMessage.split("\n", 1)[0] ?? ""
+  // Provenance is machine-derived, never prose alone: an actual merge commit
+  // (exactly two parents) whose subject matches the generated release shape.
+  const isRealMerge = mergeParentCount === 2
+  const generatedReleasePush =
+    classificationEvent === "push" && diffAvailable && isRealMerge && generatedReleaseMerge.test(subject)
+  const webOnly = diffAvailable && changedPaths.length > 0 && changedPaths.every(isWebPath)
+  const runtimeTouching = !diffAvailable || changedPaths.some(isRuntimePath)
+
+  return {
+    generatedReleasePush,
+    webOnly,
+    runHeavy: !(generatedReleasePush || webOnly),
+    fullMatrix: classificationEvent === "push",
+    runtimeTouching,
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const args = parseArguments(process.argv.slice(2))
+  const eventName = args.get("event")
+  const headCommitMessage = args.get("message")
+  const diffAvailable = args.get("diff-available")
+  const mergeParents = args.get("merge-parents")
+  if (
+    eventName === undefined ||
+    headCommitMessage === undefined ||
+    diffAvailable === undefined ||
+    mergeParents === undefined
+  ) {
+    throw new Error("--event, --message, --diff-available, and --merge-parents are required")
+  }
+
+  const mode = classifyCiMode({
+    eventName,
+    headCommitMessage,
+    changedPaths: readChangedPaths(readFileSync(0)),
+    diffAvailable: parseBoolean(diffAvailable),
+    mergeParentCount: parseMergeParents(mergeParents),
+  })
+  process.stdout.write(`${JSON.stringify(mode)}\n`)
+}
